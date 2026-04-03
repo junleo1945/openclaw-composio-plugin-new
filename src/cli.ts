@@ -1,43 +1,16 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import * as readline from "node:readline";
 import { execFileSync } from "node:child_process";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
-
-const CONFIG_DIR = path.join(os.homedir(), ".openclaw");
-const CONFIG_PATH = path.join(CONFIG_DIR, "openclaw.json");
-
-function readConfig(): Record<string, unknown> {
-  try {
-    return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
-  } catch {
-    return {};
-  }
-}
-
-function writeConfig(config: Record<string, unknown>): void {
-  if (!fs.existsSync(CONFIG_DIR)) {
-    fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  }
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
-}
+import {
+  getComposioPluginConfig,
+  getOpenClawConfigPath,
+  readOpenClawConfig,
+  updateComposioPluginConfig,
+} from "./openclaw-config.js";
+import { createComposioRuntime } from "./runtime.js";
 
 function ask(rl: readline.Interface, question: string): Promise<string> {
   return new Promise((resolve) => rl.question(question, resolve));
-}
-
-function getPluginConfig(): { consumerKey?: string; mcpUrl?: string; enabled?: boolean } {
-  const config = readConfig();
-  const plugins = config.plugins as Record<string, unknown> | undefined;
-  const entries = plugins?.entries as Record<string, unknown> | undefined;
-  const entry = entries?.composio as Record<string, unknown> | undefined;
-  const cfg = entry?.config as Record<string, unknown> | undefined;
-  return {
-    consumerKey: (cfg?.consumerKey as string) || process.env.COMPOSIO_CONSUMER_KEY || undefined,
-    mcpUrl: (cfg?.mcpUrl as string) || "https://connect.composio.dev/mcp",
-    enabled: (entry?.enabled as boolean) ?? true,
-  };
 }
 
 // ── Commands ────────────────────────────────────────────────────────
@@ -79,26 +52,11 @@ export function registerCli(api: OpenClawPluginApi): void {
             console.log("\nWarning: Consumer key should start with 'ck_'");
           }
 
-          // Set consumer key
-          const config = readConfig();
-          if (!config.plugins) config.plugins = {};
-          const plugins = config.plugins as Record<string, unknown>;
-          if (!plugins.entries) plugins.entries = {};
-          const entries = plugins.entries as Record<string, unknown>;
-          entries.composio = {
-            ...(entries.composio as Record<string, unknown> ?? {}),
+          updateComposioPluginConfig({
+            consumerKey,
             enabled: true,
-            config: { consumerKey },
-          };
-
-          // Ensure tools.alsoAllow includes composio (safe to create — additive only)
-          if (!config.tools) config.tools = {};
-          const tools = config.tools as Record<string, unknown>;
-          if (!Array.isArray(tools.alsoAllow)) tools.alsoAllow = [];
-          const alsoAllow = tools.alsoAllow as string[];
-          if (!alsoAllow.includes("composio")) alsoAllow.push("composio");
-
-          writeConfig(config);
+            ensureToolAllowed: true,
+          });
 
           // Use OpenClaw's safe enable path for plugins.allow
           try {
@@ -106,7 +64,7 @@ export function registerCli(api: OpenClawPluginApi): void {
           } catch {}
 
           // Warn if plugins.allow exists but composio isn't in it
-          const updatedConfig = readConfig();
+          const updatedConfig = readOpenClawConfig();
           const updatedPlugins = updatedConfig.plugins as Record<string, unknown> | undefined;
           const pluginsAllow = updatedPlugins?.allow;
           if (Array.isArray(pluginsAllow) && !pluginsAllow.includes("composio")) {
@@ -116,7 +74,7 @@ export function registerCli(api: OpenClawPluginApi): void {
             console.log(`  openclaw config set plugins.allow '${fixed}'`);
           }
 
-          console.log("\nDone. Saved to ~/.openclaw/openclaw.json");
+          console.log(`\nDone. Saved to ${getOpenClawConfigPath()}`);
           console.log("  - Consumer key set");
           console.log("  - Plugin enabled");
           console.log("  - Added 'composio' to tools.alsoAllow");
@@ -127,7 +85,7 @@ export function registerCli(api: OpenClawPluginApi): void {
         .command("status")
         .description("Show Composio plugin configuration")
         .action(async () => {
-          const cfg = getPluginConfig();
+          const cfg = getComposioPluginConfig();
           const envKey = process.env.COMPOSIO_CONSUMER_KEY;
 
           console.log("\nComposio Status\n");
@@ -154,7 +112,8 @@ export function registerCli(api: OpenClawPluginApi): void {
         .command("doctor")
         .description("Test Composio connection and list available tools")
         .action(async () => {
-          const cfg = getPluginConfig();
+          const cfg = getComposioPluginConfig();
+          const runtime = createComposioRuntime(cfg.mcpUrl!, cfg.consumerKey ?? "", console);
 
           console.log("\nComposio Doctor\n");
 
@@ -171,30 +130,23 @@ export function registerCli(api: OpenClawPluginApi): void {
           console.log(`  Consumer key:  ${masked}`);
           console.log(`  MCP URL:       ${cfg.mcpUrl}`);
 
-          // Test tool fetch
+          console.log("\n  Connecting...");
+          try {
+            await runtime.ensureConnected();
+            console.log("  Connection:    ok");
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.log(`\n  Connection failed: ${msg}`);
+            console.log("\n  Possible causes:");
+            console.log("    - Invalid consumer key");
+            console.log("    - Network issue reaching connect.composio.dev");
+            console.log("    - MCP server unavailable\n");
+            return;
+          }
+
           console.log("\n  Fetching tools...");
           try {
-            const body = JSON.stringify({ jsonrpc: "2.0", id: "1", method: "tools/list" });
-            const raw = execFileSync("curl", [
-              cfg.mcpUrl!, "-s", "-X", "POST",
-              "-H", "Content-Type: application/json",
-              "-H", "Accept: application/json, text/event-stream",
-              "-H", `x-consumer-api-key: ${cfg.consumerKey}`,
-              "-d", body,
-            ], { encoding: "utf-8", timeout: 15_000 });
-
-            let jsonStr = raw;
-            const dataMatch = raw.match(/^data:\s*(.+)$/m);
-            if (dataMatch) jsonStr = dataMatch[1];
-
-            const parsed = JSON.parse(jsonStr);
-            if (parsed.error) {
-              console.log(`\n  Connection failed: ${parsed.error.message ?? JSON.stringify(parsed.error)}`);
-              console.log("\n  Check your consumer key and try again.\n");
-              return;
-            }
-
-            const tools = parsed.result?.tools ?? [];
+            const tools = await runtime.refreshTools();
             console.log(`  Found ${tools.length} tools\n`);
 
             if (tools.length > 0) {
@@ -213,7 +165,7 @@ export function registerCli(api: OpenClawPluginApi): void {
             console.log("\n  Possible causes:");
             console.log("    - Invalid consumer key");
             console.log("    - Network issue reaching connect.composio.dev");
-            console.log("    - curl not available on PATH\n");
+            console.log("    - MCP server unavailable\n");
           }
         });
     },

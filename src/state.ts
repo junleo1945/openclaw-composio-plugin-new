@@ -1,10 +1,10 @@
-import type { Tool, McpClientLike } from "./types.js";
+import type { ToolCatalog, McpClientLike } from "./types.js";
 
 // Uses globalThis + Symbol.for() so the cache survives Rolldown chunk
 // duplication and multiple loadOpenClawPlugins calls (see openclaw#30784).
 
 type ComposioState = {
-  toolsCache: Map<string, { tools: Tool[]; error?: string }>;
+  toolsCache: Map<string, ToolCatalog>;
   mcpClientCache: Map<string, Promise<McpClientLike | null>>;
 };
 

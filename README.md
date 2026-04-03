@@ -2,6 +2,11 @@
 
 Access 1000+ third-party tools via Composio MCP — Gmail, Slack, GitHub, Notion, Linear, Jira, HubSpot, Salesforce, Google Drive, and more.
 
+This plugin is designed to work as a standalone OpenClaw plugin.
+You can install and configure it directly without any skill.
+
+A future skill may be added as an optional guided installer, but that skill will not be required for plugin usage.
+
 ## Install
 
 ```bash
@@ -9,6 +14,15 @@ openclaw plugins install @composio/openclaw-plugin
 ```
 
 Restart OpenClaw after installing.
+
+## Installation Modes
+
+There are two supported usage models:
+
+- Direct plugin install: install the plugin, configure `consumerKey`, restart OpenClaw, and use it normally.
+- Skill-guided install: a future skill may help users complete those same steps automatically.
+
+The plugin remains independently installable and runnable in both cases.
 
 ## Setup
 

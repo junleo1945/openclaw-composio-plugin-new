@@ -1,8 +1,7 @@
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
-import type { McpClientLike } from "./types.js";
+import type { LoggerLike, McpClientLike } from "./types.js";
 import { mcpClientCache, cacheKey } from "./state.js";
 
-export function getSharedMcpClient(mcpUrl: string, consumerKey: string, logger: OpenClawPluginApi["logger"]): Promise<McpClientLike | null> {
+export function getSharedMcpClient(mcpUrl: string, consumerKey: string, logger: LoggerLike): Promise<McpClientLike | null> {
   const key = cacheKey(mcpUrl, consumerKey);
   const existing = mcpClientCache.get(key);
   if (existing) {
@@ -24,7 +23,7 @@ export function getSharedMcpClient(mcpUrl: string, consumerKey: string, logger: 
       })
     );
     logger.debug?.("[composio] MCP client connected");
-    return client;
+    return client as McpClientLike;
   })().catch((err) => {
     logger.error(`[composio] MCP client connection failed: ${err instanceof Error ? err.message : String(err)}`);
     mcpClientCache.delete(key);

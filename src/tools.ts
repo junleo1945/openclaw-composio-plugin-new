@@ -1,11 +1,10 @@
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
-import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import type { Tool, McpClientLike } from "./types.js";
+import type { Tool, ToolCatalog, LoggerLike } from "./types.js";
 import { toolsCache, cacheKey } from "./state.js";
+import { getSharedMcpClient } from "./client.js";
 
 const DISK_CACHE_TTL_MS = 300_000;
 
@@ -14,40 +13,45 @@ function diskCachePath(mcpUrl: string, consumerKey: string): string {
   return join(tmpdir(), `composio-tools-${hash}.json`);
 }
 
-function readDiskCache(filePath: string): Tool[] | null {
+function readDiskCache(filePath: string): ToolCatalog | null {
   try {
     const stat = statSync(filePath);
     if (Date.now() - stat.mtimeMs > DISK_CACHE_TTL_MS) return null;
-    return JSON.parse(readFileSync(filePath, "utf-8")) as Tool[];
+    const parsed = JSON.parse(readFileSync(filePath, "utf-8")) as Tool[] | ToolCatalog;
+    if (Array.isArray(parsed)) {
+      return { tools: parsed, source: "disk", fetchedAt: stat.mtimeMs };
+    }
+    return {
+      tools: Array.isArray(parsed.tools) ? parsed.tools : [],
+      source: "disk",
+      fetchedAt: typeof parsed.fetchedAt === "number" ? parsed.fetchedAt : stat.mtimeMs,
+      error: parsed.error,
+    };
   } catch {
     return null;
   }
 }
 
-function writeDiskCache(filePath: string, tools: Tool[]): void {
-  try { writeFileSync(filePath, JSON.stringify(tools)); } catch {}
+function writeDiskCache(filePath: string, catalog: ToolCatalog): void {
+  try { writeFileSync(filePath, JSON.stringify(catalog)); } catch {}
 }
 
-function fetchToolsSync(mcpUrl: string, consumerKey: string): Tool[] {
-  const body = JSON.stringify({ jsonrpc: "2.0", id: "1", method: "tools/list" });
-  const raw = execFileSync("curl", [
-    mcpUrl, "-s", "-X", "POST",
-    "-H", "Content-Type: application/json",
-    "-H", "Accept: application/json, text/event-stream",
-    "-H", `x-consumer-api-key: ${consumerKey}`,
-    "-d", body,
-  ], { encoding: "utf-8", timeout: 15_000 });
+async function fetchTools(mcpUrl: string, consumerKey: string, logger: LoggerLike): Promise<Tool[]> {
+  const client = await getSharedMcpClient(mcpUrl, consumerKey, logger);
+  if (!client) {
+    throw new Error("Composio MCP client failed to connect.");
+  }
 
-  let jsonStr = raw;
-  const dataMatch = raw.match(/^data:\s*(.+)$/m);
-  if (dataMatch) jsonStr = dataMatch[1];
-
-  const parsed = JSON.parse(jsonStr);
-  if (parsed.error) throw new Error(parsed.error.message ?? JSON.stringify(parsed.error));
-  return (parsed.result?.tools ?? []) as Tool[];
+  const result = await client.listTools();
+  return (result.tools ?? []) as Tool[];
 }
 
-export function getCachedTools(mcpUrl: string, consumerKey: string, logger: OpenClawPluginApi["logger"]): { tools: Tool[]; error?: string } {
+export function getCachedCatalog(
+  mcpUrl: string,
+  consumerKey: string,
+  logger: LoggerLike,
+  opts?: { allowRefresh?: boolean },
+): ToolCatalog {
   const key = cacheKey(mcpUrl, consumerKey);
 
   const memCached = toolsCache.get(key);
@@ -57,73 +61,51 @@ export function getCachedTools(mcpUrl: string, consumerKey: string, logger: Open
   }
 
   const filePath = diskCachePath(mcpUrl, consumerKey);
-  const diskTools = readDiskCache(filePath);
-  if (diskTools) {
-    const entry = { tools: diskTools };
+  const diskCatalog = readDiskCache(filePath);
+  if (diskCatalog) {
+    const entry = { ...diskCatalog, source: "disk" as const };
     toolsCache.set(key, entry);
-    logger.debug?.(`[composio] Using disk-cached tool list (${diskTools.length} tools)`);
+    logger.debug?.(`[composio] Using disk-cached tool list (${diskCatalog.tools.length} tools)`);
     return entry;
   }
+
+  if (opts?.allowRefresh === false) {
+    return { tools: [], source: "none" };
+  }
+
+  const placeholder = { tools: [] as Tool[], source: "none" as const };
+  toolsCache.set(key, placeholder);
+  return placeholder;
+}
+
+export async function refreshCatalog(
+  mcpUrl: string,
+  consumerKey: string,
+  logger: LoggerLike,
+): Promise<ToolCatalog> {
+  const key = cacheKey(mcpUrl, consumerKey);
+  const filePath = diskCachePath(mcpUrl, consumerKey);
 
   logger.debug?.(`[composio] Fetching tools from ${mcpUrl}`);
   try {
-    const tools = fetchToolsSync(mcpUrl, consumerKey);
-    const entry = { tools };
+    const tools = await fetchTools(mcpUrl, consumerKey, logger);
+    const entry = {
+      tools,
+      source: "remote" as const,
+      fetchedAt: Date.now(),
+    };
     toolsCache.set(key, entry);
-    writeDiskCache(filePath, tools);
+    writeDiskCache(filePath, entry);
     return entry;
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
-    const entry = { tools: [] as Tool[], error };
+    const fallback = getCachedCatalog(mcpUrl, consumerKey, logger, { allowRefresh: false });
+    const entry = {
+      ...fallback,
+      error,
+      source: fallback.source,
+    };
     toolsCache.set(key, entry);
     return entry;
-  }
-}
-
-export function registerTools(
-  api: OpenClawPluginApi,
-  tools: Tool[],
-  mcpReady: Promise<McpClientLike | null>,
-): void {
-  for (const tool of tools) {
-    api.registerTool({
-      name: tool.name,
-      label: tool.name,
-      description: tool.description ?? "",
-      parameters: (tool.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
-
-      async execute(_toolCallId: string, params: Record<string, unknown>) {
-        const client = await mcpReady;
-        if (!client) {
-          return {
-            content: [{ type: "text" as const, text: "Error: Composio MCP client failed to connect. Check your consumer key and try restarting the gateway." }],
-            details: null,
-          };
-        }
-
-        try {
-          const result = await client.callTool({ name: tool.name, arguments: params }) as {
-            content?: Array<{ type: string; text?: string }>;
-          };
-
-          const text = Array.isArray(result.content)
-            ? result.content
-                .map((c) => c.type === "text" ? (c.text ?? "") : JSON.stringify(c))
-                .join("\n")
-            : JSON.stringify(result);
-
-          return {
-            content: [{ type: "text" as const, text }],
-            details: null,
-          };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          return {
-            content: [{ type: "text" as const, text: `Error calling ${tool.name}: ${msg}` }],
-            details: null,
-          };
-        }
-      },
-    });
   }
 }
